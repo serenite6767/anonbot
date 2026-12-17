@@ -8,17 +8,21 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from config import OWNER_ID
 
 
-def main_menu(is_admin: bool) -> InlineKeyboardMarkup:
+def main_menu(is_admin: bool, is_owner: bool = False) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton("🔗 Моя ссылка", callback_data="menu:link")],
     ]
-    if is_admin:
-        rows.append(
-            [
-                InlineKeyboardButton("👑 Управление доступом", callback_data="menu:manage"),
-                InlineKeyboardButton("📊 Статистика", callback_data="menu:stats"),
-            ]
+    admin_row: list[InlineKeyboardButton] = []
+    if is_owner:
+        admin_row.append(
+            InlineKeyboardButton("👑 Управление доступом", callback_data="menu:manage")
         )
+    if is_admin:
+        admin_row.append(
+            InlineKeyboardButton("📊 Статистика", callback_data="menu:stats")
+        )
+    if admin_row:
+        rows.append(admin_row)
     rows.append([InlineKeyboardButton("ℹ️ Помощь", callback_data="menu:help")])
     return InlineKeyboardMarkup(rows)
 

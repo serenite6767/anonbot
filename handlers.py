@@ -205,6 +205,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("awaiting", None)
     db.touch_user(user.id, user.first_name, user.username)
     is_admin = db.is_admin(user.id)
+    is_owner = user.id == OWNER_ID
 
     code = context.args[0] if context.args else None
     if code:
@@ -227,8 +228,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     db.clear_pending(user.id)
     await _reply(
         message,
-        texts.main_menu(user.first_name, is_admin),
-        keyboards.main_menu(is_admin),
+        texts.main_menu(user.first_name, is_admin, is_owner),
+        keyboards.main_menu(is_admin, is_owner),
     )
 
 
@@ -241,7 +242,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     db.touch_user(user.id, user.first_name, user.username)
     await _reply(
         message,
-        texts.help_screen(db.is_admin(user.id)),
+        texts.help_screen(db.is_admin(user.id), user.id == OWNER_ID),
         keyboards.back_to_menu(),
     )
 
@@ -255,8 +256,11 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     context.user_data.pop("awaiting", None)
     db.clear_pending(user.id)
     is_admin = db.is_admin(user.id)
+    is_owner = user.id == OWNER_ID
     await _reply(
-        message, texts.sending_cancelled(), keyboards.main_menu(is_admin)
+        message,
+        texts.sending_cancelled(),
+        keyboards.main_menu(is_admin, is_owner),
     )
 
 
@@ -271,6 +275,7 @@ async def button_handler(
     data = query.data or ""
     db.touch_user(user.id, user.first_name, user.username)
     is_admin = db.is_admin(user.id)
+    is_owner = user.id == OWNER_ID
 
     parts = data.split(":")
     section = parts[0]
@@ -278,12 +283,14 @@ async def button_handler(
 
     if section == "menu":
         await query.answer()
-        await _handle_menu(query, context, user, action, is_admin)
+        await _handle_menu(query, context, user, action, is_admin, is_owner)
         return
 
     if section == "admin":
-        if not is_admin:
-            await query.answer("Недостаточно прав", show_alert=True)
+        if not is_owner:
+            await query.answer(
+                "Только владелец может управлять доступом", show_alert=True
+            )
             return
         await _handle_admin_action(query, context, user, action, parts)
         return
@@ -303,14 +310,25 @@ async def button_handler(
     await query.answer()
 
 
-async def _handle_menu(query, context, user, action: str, is_admin: bool) -> None:
+async def _handle_menu(
+    query,
+    context,
+    user,
+    action: str,
+    is_admin: bool,
+    is_owner: bool = False,
+) -> None:
     if action == "link":
         code = db.get_or_create_code(user.id)
         link = await _build_link(context, code)
-        await _edit_message(query, texts.link_screen(link), keyboards.main_menu(is_admin))
+        await _edit_message(
+            query, texts.link_screen(link), keyboards.main_menu(is_admin, is_owner)
+        )
     elif action == "help":
         await _edit_message(
-            query, texts.help_screen(is_admin), keyboards.back_to_menu()
+            query,
+            texts.help_screen(is_admin, is_owner),
+            keyboards.back_to_menu(),
         )
     elif action == "stats":
         if not is_admin:
@@ -318,8 +336,8 @@ async def _handle_menu(query, context, user, action: str, is_admin: bool) -> Non
             return
         await _edit_message(query, texts.stats_screen(db.stats()), keyboards.back_to_menu())
     elif action == "manage":
-        if not is_admin:
-            await _edit_message(query, texts.no_access(), keyboards.back_to_menu())
+        if not is_owner:
+            await _edit_message(query, texts.owner_only(), keyboards.back_to_menu())
             return
         context.user_data.pop("awaiting", None)
         await _edit_message(query, texts.manage_screen(), keyboards.manage_menu())
@@ -328,8 +346,8 @@ async def _handle_menu(query, context, user, action: str, is_admin: bool) -> Non
         db.clear_pending(user.id)
         await _edit_message(
             query,
-            texts.main_menu(user.first_name, is_admin),
-            keyboards.main_menu(is_admin),
+            texts.main_menu(user.first_name, is_admin, is_owner),
+            keyboards.main_menu(is_admin, is_owner),
         )
 
 
@@ -349,6 +367,11 @@ async def _fetch_profile(context, user_id: int) -> tuple[Optional[str], Optional
 
 
 async def _handle_admin_action(query, context, user, action: str, parts: list[str]) -> None:
+    if user.id != OWNER_ID:
+        await query.answer(
+            "Только владелец может управлять доступом", show_alert=True
+        )
+        return
     if action in ("add", "remove"):
         await query.answer()
         context.user_data["awaiting"] = action
@@ -482,14 +505,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     db.touch_user(user.id, user.first_name, user.username)
 
     awaiting = context.user_data.get("awaiting")
-    if awaiting and db.is_admin(user.id):
+    if awaiting and user.id == OWNER_ID:
         await _handle_admin_input(context, message, user, awaiting)
         return
 
     target_id = db.get_pending(user.id)
     if target_id is None:
         is_admin = db.is_admin(user.id)
-        await _reply(message, texts.no_target(), keyboards.main_menu(is_admin))
+        is_owner = user.id == OWNER_ID
+        await _reply(
+            message, texts.no_target(), keyboards.main_menu(is_admin, is_owner)
+        )
         return
 
     kind = _message_kind(message)

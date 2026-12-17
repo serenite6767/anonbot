@@ -33,7 +33,7 @@ def esc(value: object) -> str:
 # ---------------------------------------------------------------------- #
 #  Главное меню и разделы
 # ---------------------------------------------------------------------- #
-def main_menu(first_name: Optional[str], is_admin: bool) -> str:
+def main_menu(first_name: Optional[str], is_admin: bool, is_owner: bool = False) -> str:
     name = esc(first_name) if first_name else "друг"
     text = (
         f"<b>👋 Привет, {name}!</b>\n\n"
@@ -43,10 +43,15 @@ def main_menu(first_name: Optional[str], is_admin: bool) -> str:
         "<blockquote>🔗 «Моя ссылка» — получить ссылку для приёма сообщений\n"
         "ℹ️ «Помощь» — как всё устроено</blockquote>"
     )
-    if is_admin:
+    if is_owner:
+        text += (
+            "\n\n👑 Ты <b>владелец бота</b>: видишь авторов сообщений и "
+            "управляешь доступом администраторов."
+        )
+    elif is_admin:
         text += (
             "\n\n👑 У тебя есть <b>доступ администратора</b>: ты видишь авторов "
-            "сообщений и управляешь доступом."
+            "сообщений, но управлять доступом может только владелец."
         )
     return text
 
@@ -78,7 +83,7 @@ def invalid_link() -> str:
     )
 
 
-def help_screen(is_admin: bool) -> str:
+def help_screen(is_admin: bool, is_owner: bool = False) -> str:
     text = (
         "<b>ℹ️ Как это работает</b>\n\n"
         "<blockquote>1. Нажми «🔗 Моя ссылка» — бот выдаст личную ссылку.\n"
@@ -87,11 +92,17 @@ def help_screen(is_admin: bool) -> str:
         "<b>Что можно отправить:</b>\n"
         f"{SUPPORTED_TYPES_LINE}"
     )
-    if is_admin:
+    if is_owner:
+        text += (
+            "\n\n<b>👑 Владелец бота</b>\n"
+            "<blockquote>Ты видишь авторов сообщений и управляешь доступом "
+            "администраторов в разделе «Управление доступом».</blockquote>"
+        )
+    elif is_admin:
         text += (
             "\n\n<b>👑 Доступ администратора</b>\n"
-            "<blockquote>Ты видишь авторов сообщений и можешь выдавать доступ "
-            "другим в разделе «Управление доступом».</blockquote>"
+            "<blockquote>Ты видишь авторов сообщений. Выдавать и забирать "
+            "доступ может только владелец бота.</blockquote>"
         )
     return text
 
@@ -115,6 +126,14 @@ def no_access() -> str:
     return (
         "🚫 <b>Недостаточно прав</b>\n\n"
         "<blockquote>Этот раздел доступен только администраторам.</blockquote>"
+    )
+
+
+def owner_only() -> str:
+    return (
+        "🔒 <b>Только для владельца</b>\n\n"
+        "<blockquote>Выдавать доступ, забирать его и смотреть список "
+        "администраторов может только владелец бота.</blockquote>"
     )
 
 
@@ -219,8 +238,8 @@ def sender_card(
 def manage_screen() -> str:
     return (
         "<b>👑 Управление доступом</b>\n\n"
-        "<blockquote>Администраторы видят, кто пишет анонимные сообщения, "
-        "и могут выдавать доступ другим.</blockquote>\n\n"
+        "<blockquote>Администраторы видят, кто пишет анонимные сообщения. "
+        "Выдавать и забирать доступ может только владелец бота.</blockquote>\n\n"
         "Выбери действие 👇"
     )
 

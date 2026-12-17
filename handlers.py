@@ -207,33 +207,26 @@ async def _deliver_to_admin(
     )
 
 
-async def _notify_admins_about_sender(bot, message: Message, chat_id: int) -> None:
-    """Рассылает карточку отправителя владельцу и админам бота (в личку)."""
+async def _send_sender_card_to_chat(
+    bot, message: Message, chat_id: int, delivered: Optional[Message]
+) -> None:
+    """Публикует карточку отправителя в привязанный чат (ответом на сообщение)."""
     sender = message.from_user
-    target = db.get_target_by_chat(chat_id)
-    title = target.get("title") if target else None
-    card = texts.sender_card(
-        sender.first_name, sender.username, sender.id, source=title
+    card = texts.sender_card_for_chat(
+        sender.first_name, sender.username, sender.id
     )
-
-    recipients = {OWNER_ID}
-    for admin in db.list_admins():
-        recipients.add(admin["user_id"])
-
-    for recipient_id in recipients:
-        try:
-            await bot.send_message(
-                chat_id=recipient_id,
-                text=card,
-                parse_mode="HTML",
-                link_preview_options=NO_PREVIEW,
-            )
-        except TelegramError as exc:
-            logger.warning(
-                "Не удалось отправить карточку отправителя %s: %s",
-                recipient_id,
-                exc,
-            )
+    reply_parameters = (
+        ReplyParameters(message_id=delivered.message_id)
+        if delivered is not None
+        else None
+    )
+    await bot.send_message(
+        chat_id=chat_id,
+        text=card,
+        parse_mode="HTML",
+        reply_parameters=reply_parameters,
+        link_preview_options=NO_PREVIEW,
+    )
 
 
 # ---------------------------------------------------------------------- #
@@ -742,8 +735,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     target_id = pending["id"]
     try:
         if pending["kind"] == "chat":
-            await _deliver_anonymous(
+            # Ссылка для группы/канала: сообщение и данные автора идут только в чат
+            delivered = await _deliver_anonymous(
                 context.bot, message, target_id, kind, chat_mode=True
+            )
+            await _send_sender_card_to_chat(
+                context.bot, message, target_id, delivered
             )
         elif db.is_admin(target_id):
             await _deliver_to_admin(context.bot, message, target_id, kind)
@@ -761,8 +758,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     db.log_message(user.id, target_id, kind)
-    if pending["kind"] == "chat":
-        await _notify_admins_about_sender(context.bot, message, target_id)
     await _reply(message, texts.sent_ok(), keyboards.after_send_menu())
 
 

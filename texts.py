@@ -217,6 +217,23 @@ def delivery_failed() -> str:
     )
 
 
+def sender_card_for_chat(
+    first_name: Optional[str],
+    username: Optional[str],
+    user_id: int,
+) -> str:
+    """Карточка отправителя для публикации в привязанный чат."""
+    name = esc(first_name) if first_name else "<i>скрыто</i>"
+    uname = f"@{esc(username)}" if username else "<i>нет</i>"
+    return (
+        "<b>🕵️ Данные отправителя</b>\n"
+        f"{DIVIDER}\n"
+        f"👤 <b>Имя:</b> {name}\n"
+        f"🔗 <b>Юзернейм:</b> {uname}\n"
+        f"🆔 <b>ID:</b> <code>{user_id}</code>"
+    )
+
+
 def anonymous_message(label: str, content: Optional[str]) -> str:
     """Оформляет анонимное сообщение как на фото: заголовок + цитата."""
     header = esc(label)
@@ -384,8 +401,8 @@ def chats_screen(lines: list[str]) -> str:
         f"{body}\n"
         f"{DIVIDER}\n"
         "<blockquote>Сообщения по ссылке для чата бот публикует в привязанный "
-        "чат анонимно, без имени отправителя. Данные автора приходят только "
-        "администраторам бота в личку.</blockquote>"
+        "чат вместе с данными автора. В личку администраторам они не "
+        "дублируются.</blockquote>"
     )
 
 

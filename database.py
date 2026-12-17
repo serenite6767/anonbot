@@ -46,7 +46,19 @@ class Database:
                 """
                 CREATE TABLE IF NOT EXISTS pending (
                     sender_id INTEGER PRIMARY KEY,
-                    target_id INTEGER NOT NULL
+                    target_id INTEGER NOT NULL,
+                    kind TEXT DEFAULT 'user'
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS targets (
+                    code TEXT PRIMARY KEY,
+                    chat_id INTEGER NOT NULL UNIQUE,
+                    title TEXT,
+                    created_by INTEGER,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
                 )
                 """
             )
@@ -69,6 +81,15 @@ class Database:
             for column in ("first_name", "username", "created_at"):
                 if column not in columns:
                     self._conn.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+
+            pending_columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(pending)")
+            }
+            if "kind" not in pending_columns:
+                self._conn.execute(
+                    "ALTER TABLE pending ADD COLUMN kind TEXT DEFAULT 'user'"
+                )
 
     # ------------------------------------------------------------------ #
     #  Внутренние помощники
@@ -187,23 +208,98 @@ class Database:
     # ------------------------------------------------------------------ #
     #  Активные диалоги (кто сейчас может отправить сообщение)
     # ------------------------------------------------------------------ #
-    def set_pending(self, sender_id: int, target_id: int) -> None:
+    def set_pending(self, sender_id: int, target_id: int, kind: str = "user") -> None:
         with self._lock, self._conn:
             self._conn.execute(
-                "INSERT OR REPLACE INTO pending (sender_id, target_id) VALUES (?, ?)",
-                (sender_id, target_id),
+                "INSERT OR REPLACE INTO pending (sender_id, target_id, kind) "
+                "VALUES (?, ?, ?)",
+                (sender_id, target_id, kind),
             )
 
-    def get_pending(self, sender_id: int) -> Optional[int]:
+    def get_pending(self, sender_id: int) -> Optional[dict[str, Any]]:
+        """Возвращает {'id': ..., 'kind': 'user' | 'chat'} или None."""
         row = self._fetchone(
-            "SELECT target_id FROM pending WHERE sender_id = ?", (sender_id,)
+            "SELECT target_id, kind FROM pending WHERE sender_id = ?", (sender_id,)
         )
-        return row["target_id"] if row else None
+        if not row:
+            return None
+        return {"id": row["target_id"], "kind": row["kind"] or "user"}
 
     def clear_pending(self, sender_id: int) -> None:
         with self._lock, self._conn:
             self._conn.execute(
                 "DELETE FROM pending WHERE sender_id = ?", (sender_id,)
+            )
+
+    # ------------------------------------------------------------------ #
+    #  Привязанные чаты (каналы и группы)
+    # ------------------------------------------------------------------ #
+    def _generate_target_code(self) -> str:
+        while True:
+            code = secrets.token_urlsafe(8)
+            busy_user = self._conn.execute(
+                "SELECT 1 FROM users WHERE link_code = ?", (code,)
+            ).fetchone()
+            busy_target = self._conn.execute(
+                "SELECT 1 FROM targets WHERE code = ?", (code,)
+            ).fetchone()
+            if not busy_user and not busy_target:
+                return code
+
+    def create_target_code(
+        self,
+        chat_id: int,
+        title: Optional[str],
+        created_by: Optional[int] = None,
+    ) -> str:
+        """Привязывает чат и возвращает код ссылки (для чата — один код)."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT code FROM targets WHERE chat_id = ?", (chat_id,)
+            ).fetchone()
+            if row:
+                self._conn.execute(
+                    "UPDATE targets SET title = ?, "
+                    "created_by = COALESCE(?, created_by) WHERE chat_id = ?",
+                    (title, created_by, chat_id),
+                )
+                return row["code"]
+
+            code = self._generate_target_code()
+            self._conn.execute(
+                """
+                INSERT INTO targets (code, chat_id, title, created_by, created_at)
+                VALUES (?, ?, ?, ?, datetime('now', 'localtime'))
+                """,
+                (code, chat_id, title, created_by),
+            )
+            return code
+
+    def get_target_by_code(self, code: str) -> Optional[dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT code, chat_id, title FROM targets WHERE code = ?", (code,)
+        )
+        return dict(row) if row else None
+
+    def get_target_by_chat(self, chat_id: int) -> Optional[dict[str, Any]]:
+        row = self._fetchone(
+            "SELECT code, chat_id, title FROM targets WHERE chat_id = ?", (chat_id,)
+        )
+        return dict(row) if row else None
+
+    def list_targets(self) -> list[dict[str, Any]]:
+        rows = self._fetchall(
+            "SELECT code, chat_id, title, created_by, created_at "
+            "FROM targets ORDER BY created_at, chat_id"
+        )
+        return [dict(row) for row in rows]
+
+    def delete_target(self, chat_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM targets WHERE chat_id = ?", (chat_id,))
+            self._conn.execute(
+                "DELETE FROM pending WHERE kind = 'chat' AND target_id = ?",
+                (chat_id,),
             )
 
     # ------------------------------------------------------------------ #

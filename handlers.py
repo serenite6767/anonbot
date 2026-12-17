@@ -65,12 +65,20 @@ async def _edit_message(query, text: str, keyboard=None) -> None:
         await _reply(query.message, text, keyboard)
 
 
-async def _build_link(context: ContextTypes.DEFAULT_TYPE, code: str) -> str:
+async def _bot_username(context: ContextTypes.DEFAULT_TYPE) -> Optional[str]:
     username = context.bot_data.get("username")
     if not username:
-        me = await context.bot.get_me()
+        try:
+            me = await context.bot.get_me()
+        except TelegramError:
+            return None
         username = me.username
         context.bot_data["username"] = username
+    return username
+
+
+async def _build_link(context: ContextTypes.DEFAULT_TYPE, code: str) -> str:
+    username = await _bot_username(context) or "bot"
     return f"https://t.me/{username}?start={code}"
 
 
@@ -118,13 +126,19 @@ async def _send_media(
 #  Доставка анонимных сообщений
 # ---------------------------------------------------------------------- #
 async def _deliver_anonymous(
-    bot, message: Message, target_id: int, kind: str
+    bot,
+    message: Message,
+    target_id: int,
+    kind: str,
+    chat_mode: bool = False,
 ) -> Optional[Message]:
     """Отправляет получателю сообщение без данных об отправителе.
 
+    chat_mode=True — заголовок для публикации в привязанный чат.
     Возвращает первое отправленное сообщение (для ответа карточкой).
     """
-    label = texts.KIND_LABELS[kind]
+    labels = texts.CHAT_KIND_LABELS if chat_mode else texts.KIND_LABELS
+    label = labels[kind]
     content = message.text if kind == "text" else message.caption
 
     if kind == "text":
@@ -193,6 +207,35 @@ async def _deliver_to_admin(
     )
 
 
+async def _notify_admins_about_sender(bot, message: Message, chat_id: int) -> None:
+    """Рассылает карточку отправителя владельцу и админам бота (в личку)."""
+    sender = message.from_user
+    target = db.get_target_by_chat(chat_id)
+    title = target.get("title") if target else None
+    card = texts.sender_card(
+        sender.first_name, sender.username, sender.id, source=title
+    )
+
+    recipients = {OWNER_ID}
+    for admin in db.list_admins():
+        recipients.add(admin["user_id"])
+
+    for recipient_id in recipients:
+        try:
+            await bot.send_message(
+                chat_id=recipient_id,
+                text=card,
+                parse_mode="HTML",
+                link_preview_options=NO_PREVIEW,
+            )
+        except TelegramError as exc:
+            logger.warning(
+                "Не удалось отправить карточку отправителя %s: %s",
+                recipient_id,
+                exc,
+            )
+
+
 # ---------------------------------------------------------------------- #
 #  Команды
 # ---------------------------------------------------------------------- #
@@ -203,12 +246,19 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     context.user_data.pop("awaiting", None)
+    context.user_data.pop("awaiting_chat_link", None)
     db.touch_user(user.id, user.first_name, user.username)
     is_admin = db.is_admin(user.id)
     is_owner = user.id == OWNER_ID
 
     code = context.args[0] if context.args else None
     if code:
+        target = db.get_target_by_code(code)
+        if target is not None:
+            db.set_pending(user.id, target["chat_id"], kind="chat")
+            await _reply(message, texts.sender_prompt(), keyboards.cancel_keyboard())
+            return
+
         owner_id = db.get_owner_by_code(code)
         if owner_id is None:
             db.clear_pending(user.id)
@@ -254,6 +304,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     context.user_data.pop("awaiting", None)
+    context.user_data.pop("awaiting_chat_link", None)
     db.clear_pending(user.id)
     is_admin = db.is_admin(user.id)
     is_owner = user.id == OWNER_ID
@@ -262,6 +313,39 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         texts.sending_cancelled(),
         keyboards.main_menu(is_admin, is_owner),
     )
+
+
+async def cmd_bind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Команда /bind в группе/канале: привязывает чат (только владелец)."""
+    message = update.message
+    user = update.effective_user
+    chat = update.effective_chat
+    if message is None or user is None or chat is None:
+        return
+    if user.id != OWNER_ID:
+        return
+
+    if chat.type == "private":
+        await _reply(
+            message, texts.chat_bind_private_only(), keyboards.cancel_keyboard()
+        )
+        return
+
+    title = chat.title or f"Чат {chat.id}"
+    code = db.create_target_code(chat.id, title, user.id)
+    link = await _build_link(context, code)
+    text = texts.chat_linked(title, chat.id, link)
+
+    # Ссылку отправляем владельцу в личку, чтобы не спамить в чат
+    try:
+        await context.bot.send_message(
+            chat_id=OWNER_ID,
+            text=text,
+            parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
+        )
+    except TelegramError:
+        await _reply(message, text)
 
 
 # ---------------------------------------------------------------------- #
@@ -293,6 +377,15 @@ async def button_handler(
             )
             return
         await _handle_admin_action(query, context, user, action, parts)
+        return
+
+    if section == "chat":
+        if not is_owner:
+            await query.answer(
+                "Только владелец может привязывать чаты", show_alert=True
+            )
+            return
+        await _handle_chat_action(query, context, user, action, parts)
         return
 
     if section == "send" and action == "more":
@@ -340,9 +433,18 @@ async def _handle_menu(
             await _edit_message(query, texts.owner_only(), keyboards.back_to_menu())
             return
         context.user_data.pop("awaiting", None)
+        context.user_data.pop("awaiting_chat_link", None)
         await _edit_message(query, texts.manage_screen(), keyboards.manage_menu())
+    elif action == "chats":
+        if not is_owner:
+            await _edit_message(query, texts.owner_only(), keyboards.back_to_menu())
+            return
+        context.user_data.pop("awaiting", None)
+        context.user_data.pop("awaiting_chat_link", None)
+        await _show_chats(context, query)
     elif action == "back":
         context.user_data.pop("awaiting", None)
+        context.user_data.pop("awaiting_chat_link", None)
         db.clear_pending(user.id)
         await _edit_message(
             query,
@@ -374,6 +476,7 @@ async def _handle_admin_action(query, context, user, action: str, parts: list[st
         return
     if action in ("add", "remove"):
         await query.answer()
+        context.user_data.pop("awaiting_chat_link", None)
         context.user_data["awaiting"] = action
         await _edit_message(
             query, texts.await_admin_id(action), keyboards.cancel_keyboard()
@@ -447,6 +550,115 @@ async def _revoke_admin(query, context, target_id: int) -> None:
 
 
 # ---------------------------------------------------------------------- #
+#  Каналы и группы
+# ---------------------------------------------------------------------- #
+async def _show_chats(context, query) -> None:
+    targets = db.list_targets()
+    lines: list[str] = []
+    for target in targets:
+        link = await _build_link(context, target["code"])
+        lines.append(
+            texts.chat_line(target.get("title"), target["chat_id"], link)
+        )
+    await _edit_message(
+        query, texts.chats_screen(lines), keyboards.chats_menu(targets)
+    )
+
+
+async def _unlink_chat(query, context, chat_id: int) -> None:
+    target = db.get_target_by_chat(chat_id)
+    if target is None:
+        await query.answer("Чат уже отвязан", show_alert=True)
+        return
+    db.delete_target(chat_id)
+    await query.answer("Чат отвязан")
+    await _show_chats(context, query)
+
+
+async def _handle_chat_action(
+    query, context, user, action: str, parts: list[str]
+) -> None:
+    if user.id != OWNER_ID:
+        await query.answer(
+            "Только владелец может привязывать чаты", show_alert=True
+        )
+        return
+
+    if action == "add":
+        await query.answer()
+        context.user_data.pop("awaiting", None)
+        context.user_data["awaiting_chat_link"] = True
+        username = await _bot_username(context)
+        await _edit_message(
+            query, texts.chat_add_prompt(username), keyboards.cancel_keyboard()
+        )
+    elif action == "unlink" and len(parts) > 2 and parts[2].lstrip("-").isdigit():
+        await _unlink_chat(query, context, int(parts[2]))
+    else:
+        await query.answer()
+
+
+async def _handle_chat_link_input(context, message: Message, user) -> None:
+    """Привязка чата по пересланному сообщению, ID или @username."""
+    chat_id: Optional[int] = None
+    title: Optional[str] = None
+
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None:
+        # Пересылка из канала/группы (MessageOriginChannel / MessageOriginChat)
+        chat = getattr(origin, "chat", None) or getattr(origin, "sender_chat", None)
+        if chat is None:
+            await _reply(
+                message, texts.chat_not_recognized(), keyboards.cancel_keyboard()
+            )
+            return
+        chat_id = chat.id
+        title = getattr(chat, "title", None)
+    else:
+        raw = (message.text or "").strip()
+        if not raw:
+            await _reply(
+                message, texts.chat_not_recognized(), keyboards.cancel_keyboard()
+            )
+            return
+        if raw.lstrip("-").isdigit():
+            chat_id = int(raw)
+        elif raw.startswith("@"):
+            try:
+                chat = await context.bot.get_chat(raw)
+            except TelegramError:
+                await _reply(
+                    message, texts.chat_unavailable(), keyboards.cancel_keyboard()
+                )
+                return
+            chat_id = chat.id
+            title = getattr(chat, "title", None)
+        else:
+            await _reply(
+                message, texts.chat_not_recognized(), keyboards.cancel_keyboard()
+            )
+            return
+
+    try:
+        chat = await context.bot.get_chat(chat_id)
+    except TelegramError:
+        await _reply(
+            message, texts.chat_unavailable(), keyboards.cancel_keyboard()
+        )
+        return
+
+    title = title or getattr(chat, "title", None) or f"Чат {chat_id}"
+    code = db.create_target_code(chat_id, title, user.id)
+    link = await _build_link(context, code)
+    context.user_data.pop("awaiting_chat_link", None)
+    await _reply(
+        message,
+        texts.chat_linked(title, chat_id, link),
+        keyboards.main_menu(True, True),
+    )
+
+
+# ---------------------------------------------------------------------- #
 #  Входящие сообщения
 # ---------------------------------------------------------------------- #
 async def _handle_admin_input(context, message: Message, user, mode: str) -> None:
@@ -504,13 +716,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     db.touch_user(user.id, user.first_name, user.username)
 
+    if context.user_data.get("awaiting_chat_link") and user.id == OWNER_ID:
+        await _handle_chat_link_input(context, message, user)
+        return
+
     awaiting = context.user_data.get("awaiting")
     if awaiting and user.id == OWNER_ID:
         await _handle_admin_input(context, message, user, awaiting)
         return
 
-    target_id = db.get_pending(user.id)
-    if target_id is None:
+    pending = db.get_pending(user.id)
+    if pending is None:
         is_admin = db.is_admin(user.id)
         is_owner = user.id == OWNER_ID
         await _reply(
@@ -523,8 +739,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await _reply(message, texts.unsupported())
         return
 
+    target_id = pending["id"]
     try:
-        if db.is_admin(target_id):
+        if pending["kind"] == "chat":
+            await _deliver_anonymous(
+                context.bot, message, target_id, kind, chat_mode=True
+            )
+        elif db.is_admin(target_id):
             await _deliver_to_admin(context.bot, message, target_id, kind)
         else:
             await _deliver_anonymous(context.bot, message, target_id, kind)
@@ -540,6 +761,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     db.log_message(user.id, target_id, kind)
+    if pending["kind"] == "chat":
+        await _notify_admins_about_sender(context.bot, message, target_id)
     await _reply(message, texts.sent_ok(), keyboards.after_send_menu())
 
 

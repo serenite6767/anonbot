@@ -12,11 +12,14 @@ def main_menu(is_admin: bool, is_owner: bool = False) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton("🔗 Моя ссылка", callback_data="menu:link")],
     ]
-    admin_row: list[InlineKeyboardButton] = []
     if is_owner:
-        admin_row.append(
-            InlineKeyboardButton("👑 Управление доступом", callback_data="menu:manage")
+        rows.append(
+            [
+                InlineKeyboardButton("👑 Управление доступом", callback_data="menu:manage"),
+                InlineKeyboardButton("📢 Каналы и группы", callback_data="menu:chats"),
+            ]
         )
+    admin_row: list[InlineKeyboardButton] = []
     if is_admin:
         admin_row.append(
             InlineKeyboardButton("📊 Статистика", callback_data="menu:stats")
@@ -78,4 +81,21 @@ def admins_menu(admins: list[dict[str, Any]]) -> InlineKeyboardMarkup:
         )
     rows.append([InlineKeyboardButton("➕ Выдать доступ", callback_data="admin:add")])
     rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="admin:manage")])
+    return InlineKeyboardMarkup(rows)
+
+
+def chats_menu(targets: list[dict[str, Any]]) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for target in targets:
+        title = target.get("title") or f"Чат {target['chat_id']}"
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    f"❌ Отвязать · {title}",
+                    callback_data=f"chat:unlink:{target['chat_id']}",
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton("➕ Привязать чат", callback_data="chat:add")])
+    rows.append([InlineKeyboardButton("⬅️ Назад", callback_data="menu:back")])
     return InlineKeyboardMarkup(rows)

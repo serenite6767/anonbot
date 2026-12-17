@@ -19,6 +19,19 @@ KIND_LABELS = {
     "sticker": "У тебя новый анонимный стикер!",
 }
 
+# Заголовки для публикаций в привязанный чат (канал/группа)
+CHAT_KIND_LABELS = {
+    "text": "Новое анонимное сообщение!",
+    "photo": "Новое анонимное фото!",
+    "video": "Новое анонимное видео!",
+    "animation": "Новая анонимная GIF!",
+    "audio": "Новое анонимное аудио!",
+    "document": "Новый анонимный документ!",
+    "voice": "Новое анонимное голосовое!",
+    "video_note": "Новый анонимный кружок!",
+    "sticker": "Новый анонимный стикер!",
+}
+
 SUPPORTED_TYPES_LINE = (
     "📝 текст · 🖼 фото · 🎬 видео · 🎞 GIF · 🎧 аудио\n"
     "🎤 голосовое · ⭕️ кружок · 😀 стикер · 📎 документ"
@@ -216,14 +229,17 @@ def sender_card(
     first_name: Optional[str],
     username: Optional[str],
     user_id: int,
+    source: Optional[str] = None,
 ) -> str:
     """Карточка отправителя для администраторов."""
     name = esc(first_name) if first_name else "<i>скрыто</i>"
     uname = f"@{esc(username)}" if username else "<i>нет</i>"
+    source_line = f"📢 <b>Чат:</b> {esc(source)}\n" if source else ""
     return (
         "<b>🕵️ Данные отправителя</b>\n"
         f"{DIVIDER}\n"
-        f"👤 <b>Имя:</b> {name}\n"
+        + source_line
+        + f"👤 <b>Имя:</b> {name}\n"
         f"🔗 <b>Юзернейм:</b> {uname}\n"
         f"🆔 <b>ID:</b> <code>{user_id}</code>\n"
         f"{DIVIDER}\n"
@@ -354,4 +370,80 @@ def admin_revoked_notice() -> str:
         "🔒 <b>Доступ администратора снят</b>\n\n"
         "<blockquote>Анонимные сообщения снова приходят без данных "
         "об отправителе.</blockquote>"
+    )
+
+
+# ---------------------------------------------------------------------- #
+#  Каналы и группы (ссылки для чатов)
+# ---------------------------------------------------------------------- #
+def chats_screen(lines: list[str]) -> str:
+    body = "\n".join(lines) if lines else "<i>Пока ни один чат не привязан.</i>"
+    return (
+        "<b>📢 Каналы и группы</b>\n"
+        f"{DIVIDER}\n"
+        f"{body}\n"
+        f"{DIVIDER}\n"
+        "<blockquote>Сообщения по ссылке для чата бот публикует в привязанный "
+        "чат анонимно, без имени отправителя. Данные автора приходят только "
+        "администраторам бота в личку.</blockquote>"
+    )
+
+
+def chat_line(title: Optional[str], chat_id: int, link: str) -> str:
+    name = esc(title) if title else f"Чат {chat_id}"
+    return (
+        f"• <b>{name}</b> · <code>{chat_id}</code>\n"
+        f"  🔗 <code>{esc(link)}</code>"
+    )
+
+
+def chat_add_prompt(bot_username: Optional[str]) -> str:
+    uname = esc(bot_username) if bot_username else "bot"
+    return (
+        "<b>➕ Привязка группы или канала</b>\n\n"
+        "Выбери любой способ:\n\n"
+        "<blockquote>1. <b>Команда в чате</b> — добавь бота в группу или "
+        f"сделай его администратором канала и отправь там "
+        f"<code>/bind@{uname}</code>.\n"
+        "2. <b>Пересылка</b> — перешли сюда любое сообщение из канала "
+        "(для каналов).\n"
+        "3. <b>ID или @username</b> — отправь ID чата "
+        "(например <code>-1001234567890</code>) или его публичный "
+        "<code>@username</code>.</blockquote>\n\n"
+        "⚠️ Без прав на публикацию в чате бот не сможет присылать туда "
+        "сообщения."
+    )
+
+
+def chat_linked(title: Optional[str], chat_id: int, link: str) -> str:
+    name = esc(title) if title else f"Чат {chat_id}"
+    return (
+        f"✅ Чат <b>{name}</b> привязан!\n\n"
+        f"🔗 Ссылка для анонимных сообщений:\n<code>{esc(link)}</code>\n\n"
+        "<blockquote>Отправь ссылку тем, кто хочет задать анонимный вопрос — "
+        "всё, что по ней напишут, бот опубликует в этот чат.</blockquote>"
+    )
+
+
+def chat_not_recognized() -> str:
+    return (
+        "⚠️ <b>Не получилось определить чат</b>\n\n"
+        "<blockquote>Перешли сообщение именно из канала, либо отправь ID вида "
+        "<code>-1001234567890</code> или <code>@username</code>.</blockquote>"
+    )
+
+
+def chat_unavailable() -> str:
+    return (
+        "⚠️ <b>Нет доступа к чату</b>\n\n"
+        "<blockquote>Добавь бота в эту группу или сделай его администратором "
+        "канала, а потом попробуй снова.</blockquote>"
+    )
+
+
+def chat_bind_private_only() -> str:
+    return (
+        "ℹ️ <b>Команда для чата</b>\n\n"
+        "<blockquote>Отправь <code>/bind</code> в самой группе или канале, "
+        "куда бот должен присылать анонимные сообщения.</blockquote>"
     )

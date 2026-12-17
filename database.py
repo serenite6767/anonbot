@@ -1,0 +1,240 @@
+"""Работа с SQLite-базой бота."""
+from __future__ import annotations
+
+import logging
+import secrets
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any, Optional
+
+from config import DB_PATH, OWNER_ID
+
+logger = logging.getLogger(__name__)
+
+UserRow = dict[str, Any]
+
+
+class Database:
+    """Потокобезопасная обёртка над SQLite."""
+
+    def __init__(self, path: str | Path = DB_PATH) -> None:
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+        logger.info("База данных открыта: %s", path)
+
+    # ------------------------------------------------------------------ #
+    #  Схема и миграции
+    # ------------------------------------------------------------------ #
+    def _init_schema(self) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS users (
+                    user_id INTEGER PRIMARY KEY,
+                    link_code TEXT UNIQUE,
+                    role TEXT DEFAULT 'user',
+                    first_name TEXT,
+                    username TEXT,
+                    created_at TEXT
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS pending (
+                    sender_id INTEGER PRIMARY KEY,
+                    target_id INTEGER NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS messages_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    sender_id INTEGER NOT NULL,
+                    target_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+                )
+                """
+            )
+            # Мягкая миграция старой базы: добавляем недостающие колонки
+            columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(users)")
+            }
+            for column in ("first_name", "username", "created_at"):
+                if column not in columns:
+                    self._conn.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+
+    # ------------------------------------------------------------------ #
+    #  Внутренние помощники
+    # ------------------------------------------------------------------ #
+    def _fetchone(self, sql: str, params: tuple = ()) -> Optional[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(sql, params).fetchone()
+
+    def _fetchall(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
+
+    # ------------------------------------------------------------------ #
+    #  Пользователи
+    # ------------------------------------------------------------------ #
+    def touch_user(
+        self,
+        user_id: int,
+        first_name: Optional[str],
+        username: Optional[str],
+    ) -> None:
+        """Создаёт запись о пользователе или обновляет имя/юзернейм."""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT user_id FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if row is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO users (user_id, first_name, username, created_at)
+                    VALUES (?, ?, ?, datetime('now', 'localtime'))
+                    """,
+                    (user_id, first_name, username),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE users SET first_name = ?, username = ? WHERE user_id = ?",
+                    (first_name, username, user_id),
+                )
+
+    def get_user(self, user_id: int) -> Optional[UserRow]:
+        row = self._fetchone(
+            "SELECT user_id, link_code, role, first_name, username "
+            "FROM users WHERE user_id = ?",
+            (user_id,),
+        )
+        return dict(row) if row else None
+
+    def is_admin(self, user_id: int) -> bool:
+        if user_id == OWNER_ID:
+            return True
+        row = self._fetchone(
+            "SELECT role FROM users WHERE user_id = ?", (user_id,)
+        )
+        return bool(row and row["role"] == "admin")
+
+    def set_role(self, user_id: int, role: str) -> None:
+        # гарантируем, что у пользователя есть запись и личная ссылка
+        self.get_or_create_code(user_id)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE users SET role = ? WHERE user_id = ?", (role, user_id)
+            )
+
+    def list_admins(self) -> list[UserRow]:
+        rows = self._fetchall(
+            """
+            SELECT user_id, first_name, username, role
+            FROM users
+            WHERE role = 'admin'
+            ORDER BY user_id
+            """
+        )
+        return [dict(row) for row in rows]
+
+    # ------------------------------------------------------------------ #
+    #  Личные ссылки
+    # ------------------------------------------------------------------ #
+    def get_or_create_code(self, user_id: int) -> str:
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT link_code FROM users WHERE user_id = ?", (user_id,)
+            ).fetchone()
+            if row and row["link_code"] and row["link_code"] != str(user_id):
+                return row["link_code"]
+
+            while True:
+                code = secrets.token_urlsafe(8)
+                busy = self._conn.execute(
+                    "SELECT 1 FROM users WHERE link_code = ?", (code,)
+                ).fetchone()
+                if not busy:
+                    break
+
+            if row is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO users (user_id, link_code, created_at)
+                    VALUES (?, ?, datetime('now', 'localtime'))
+                    """,
+                    (user_id, code),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE users SET link_code = ? WHERE user_id = ?",
+                    (code, user_id),
+                )
+            return code
+
+    def get_owner_by_code(self, code: str) -> Optional[int]:
+        row = self._fetchone(
+            "SELECT user_id FROM users WHERE link_code = ?", (code,)
+        )
+        return row["user_id"] if row else None
+
+    # ------------------------------------------------------------------ #
+    #  Активные диалоги (кто сейчас может отправить сообщение)
+    # ------------------------------------------------------------------ #
+    def set_pending(self, sender_id: int, target_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO pending (sender_id, target_id) VALUES (?, ?)",
+                (sender_id, target_id),
+            )
+
+    def get_pending(self, sender_id: int) -> Optional[int]:
+        row = self._fetchone(
+            "SELECT target_id FROM pending WHERE sender_id = ?", (sender_id,)
+        )
+        return row["target_id"] if row else None
+
+    def clear_pending(self, sender_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM pending WHERE sender_id = ?", (sender_id,)
+            )
+
+    # ------------------------------------------------------------------ #
+    #  Журнал сообщений и статистика
+    # ------------------------------------------------------------------ #
+    def log_message(self, sender_id: int, target_id: int, kind: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                """
+                INSERT INTO messages_log (sender_id, target_id, kind, created_at)
+                VALUES (?, ?, ?, datetime('now', 'localtime'))
+                """,
+                (sender_id, target_id, kind),
+            )
+
+    def stats(self) -> dict[str, int]:
+        def scalar(sql: str) -> int:
+            row = self._fetchone(sql)
+            return int(row[0]) if row else 0
+
+        return {
+            "users": scalar("SELECT COUNT(*) FROM users"),
+            "admins": scalar("SELECT COUNT(*) FROM users WHERE role = 'admin'"),
+            "messages": scalar("SELECT COUNT(*) FROM messages_log"),
+            "messages_today": scalar(
+                "SELECT COUNT(*) FROM messages_log "
+                "WHERE date(created_at) = date('now', 'localtime')"
+            ),
+            "pending": scalar("SELECT COUNT(*) FROM pending"),
+        }
+
+
+# Единый экземпляр базы для всего бота
+db = Database()

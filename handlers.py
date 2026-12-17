@@ -1,0 +1,526 @@
+"""Обработчики Telegram-бота."""
+from __future__ import annotations
+
+import logging
+from typing import Optional
+
+from telegram import LinkPreviewOptions, Message, ReplyParameters, Update
+from telegram.error import BadRequest, TelegramError
+from telegram.ext import ContextTypes
+
+import keyboards
+import texts
+from config import CAPTION_LIMIT, OWNER_ID
+from database import db
+
+logger = logging.getLogger(__name__)
+
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+
+MEDIA_KINDS = (
+    "photo",
+    "video",
+    "animation",
+    "audio",
+    "document",
+    "voice",
+    "video_note",
+    "sticker",
+)
+
+# Запас длины под заголовок «📩 Анонимное ...» в подписи к медиа
+CAPTION_RESERVE = 120
+
+
+# ---------------------------------------------------------------------- #
+#  Вспомогательные функции
+# ---------------------------------------------------------------------- #
+async def _reply(
+    message: Message,
+    text: str,
+    keyboard=None,
+) -> None:
+    await message.reply_text(
+        text,
+        parse_mode="HTML",
+        reply_markup=keyboard,
+        link_preview_options=NO_PREVIEW,
+    )
+
+
+async def _edit_message(query, text: str, keyboard=None) -> None:
+    """Редактирует сообщение с меню, а если не вышло — отправляет новое."""
+    try:
+        await query.message.edit_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=keyboard,
+            link_preview_options=NO_PREVIEW,
+        )
+    except BadRequest as exc:
+        if "not modified" in str(exc).lower():
+            return
+        await _reply(query.message, text, keyboard)
+    except TelegramError:
+        await _reply(query.message, text, keyboard)
+
+
+async def _build_link(context: ContextTypes.DEFAULT_TYPE, code: str) -> str:
+    username = context.bot_data.get("username")
+    if not username:
+        me = await context.bot.get_me()
+        username = me.username
+        context.bot_data["username"] = username
+    return f"https://t.me/{username}?start={code}"
+
+
+def _message_kind(message: Message) -> Optional[str]:
+    if message.text:
+        return "text"
+    for kind in MEDIA_KINDS:
+        if getattr(message, kind, None):
+            return kind
+    return None
+
+
+def _media_file_id(message: Message, kind: str) -> Optional[str]:
+    """Возвращает file_id медиа; для фото — самый большой размер (photo[-1])."""
+    value = getattr(message, kind, None)
+    if not value:
+        return None
+    if kind == "photo":
+        # message.photo — это кортеж PhotoSize от меньшего к большему
+        return value[-1].file_id
+    return value.file_id
+
+
+async def _send_media(
+    bot,
+    chat_id: int,
+    kind: str,
+    file_id: str,
+    **kwargs,
+):
+    senders = {
+        "photo": bot.send_photo,
+        "video": bot.send_video,
+        "animation": bot.send_animation,
+        "audio": bot.send_audio,
+        "document": bot.send_document,
+        "voice": bot.send_voice,
+        "video_note": bot.send_video_note,
+        "sticker": bot.send_sticker,
+    }
+    return await senders[kind](chat_id=chat_id, **{kind: file_id}, **kwargs)
+
+
+# ---------------------------------------------------------------------- #
+#  Доставка анонимных сообщений
+# ---------------------------------------------------------------------- #
+async def _deliver_anonymous(
+    bot, message: Message, target_id: int, kind: str
+) -> Optional[Message]:
+    """Отправляет получателю сообщение без данных об отправителе.
+
+    Возвращает первое отправленное сообщение (для ответа карточкой).
+    """
+    label = texts.KIND_LABELS[kind]
+    content = message.text if kind == "text" else message.caption
+
+    if kind == "text":
+        return await bot.send_message(
+            chat_id=target_id,
+            text=texts.anonymous_message(label, content),
+            parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
+        )
+
+    file_id = _media_file_id(message, kind)
+
+    # Медиа, к которому Telegram не позволяет прикрепить подпись
+    if kind in ("voice", "video_note", "sticker"):
+        sent = await _send_media(bot, target_id, kind, file_id)
+        if content:
+            await bot.send_message(
+                chat_id=target_id,
+                text=texts.anonymous_message(label, content),
+                parse_mode="HTML",
+                link_preview_options=NO_PREVIEW,
+            )
+        return sent
+
+    # Медиа с подписью: если подпись длинная — отправляем её отдельным сообщением
+    if content and len(content) <= CAPTION_LIMIT - CAPTION_RESERVE:
+        return await _send_media(
+            bot,
+            target_id,
+            kind,
+            file_id,
+            caption=texts.anonymous_message(label, content),
+            parse_mode="HTML",
+        )
+
+    sent = await _send_media(bot, target_id, kind, file_id)
+    if content:
+        await bot.send_message(
+            chat_id=target_id,
+            text=texts.anonymous_message(label, content),
+            parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
+        )
+    return sent
+
+
+async def _deliver_to_admin(
+    bot, message: Message, target_id: int, kind: str
+) -> None:
+    """Админ получает оформленное анонимное сообщение и карточку отправителя."""
+    sender = message.from_user
+    delivered = await _deliver_anonymous(bot, message, target_id, kind)
+
+    card = texts.sender_card(sender.first_name, sender.username, sender.id)
+    reply_parameters = (
+        ReplyParameters(message_id=delivered.message_id)
+        if delivered is not None
+        else None
+    )
+    await bot.send_message(
+        chat_id=target_id,
+        text=card,
+        parse_mode="HTML",
+        reply_parameters=reply_parameters,
+        link_preview_options=NO_PREVIEW,
+    )
+
+
+# ---------------------------------------------------------------------- #
+#  Команды
+# ---------------------------------------------------------------------- #
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+
+    context.user_data.pop("awaiting", None)
+    db.touch_user(user.id, user.first_name, user.username)
+    is_admin = db.is_admin(user.id)
+
+    code = context.args[0] if context.args else None
+    if code:
+        owner_id = db.get_owner_by_code(code)
+        if owner_id is None:
+            db.clear_pending(user.id)
+            await _reply(message, texts.invalid_link(), keyboards.back_to_menu())
+            return
+        if owner_id == user.id:
+            db.clear_pending(user.id)
+            link = await _build_link(context, code)
+            await _reply(
+                message, texts.own_link_notice(link), keyboards.back_to_menu()
+            )
+            return
+        db.set_pending(user.id, owner_id)
+        await _reply(message, texts.sender_prompt(), keyboards.cancel_keyboard())
+        return
+
+    db.clear_pending(user.id)
+    await _reply(
+        message,
+        texts.main_menu(user.first_name, is_admin),
+        keyboards.main_menu(is_admin),
+    )
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+
+    db.touch_user(user.id, user.first_name, user.username)
+    await _reply(
+        message,
+        texts.help_screen(db.is_admin(user.id)),
+        keyboards.back_to_menu(),
+    )
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+
+    context.user_data.pop("awaiting", None)
+    db.clear_pending(user.id)
+    is_admin = db.is_admin(user.id)
+    await _reply(
+        message, texts.sending_cancelled(), keyboards.main_menu(is_admin)
+    )
+
+
+# ---------------------------------------------------------------------- #
+#  Inline-кнопки
+# ---------------------------------------------------------------------- #
+async def button_handler(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    query = update.callback_query
+    user = query.from_user
+    data = query.data or ""
+    db.touch_user(user.id, user.first_name, user.username)
+    is_admin = db.is_admin(user.id)
+
+    parts = data.split(":")
+    section = parts[0]
+    action = parts[1] if len(parts) > 1 else ""
+
+    if section == "menu":
+        await query.answer()
+        await _handle_menu(query, context, user, action, is_admin)
+        return
+
+    if section == "admin":
+        if not is_admin:
+            await query.answer("Недостаточно прав", show_alert=True)
+            return
+        await _handle_admin_action(query, context, user, action, parts)
+        return
+
+    if section == "send" and action == "more":
+        await query.answer()
+        if db.get_pending(user.id):
+            await _edit_message(
+                query, texts.send_more_prompt(), keyboards.cancel_keyboard()
+            )
+        else:
+            await _edit_message(
+                query, texts.expired_link(), keyboards.back_to_menu()
+            )
+        return
+
+    await query.answer()
+
+
+async def _handle_menu(query, context, user, action: str, is_admin: bool) -> None:
+    if action == "link":
+        code = db.get_or_create_code(user.id)
+        link = await _build_link(context, code)
+        await _edit_message(query, texts.link_screen(link), keyboards.main_menu(is_admin))
+    elif action == "help":
+        await _edit_message(
+            query, texts.help_screen(is_admin), keyboards.back_to_menu()
+        )
+    elif action == "stats":
+        if not is_admin:
+            await _edit_message(query, texts.no_access(), keyboards.back_to_menu())
+            return
+        await _edit_message(query, texts.stats_screen(db.stats()), keyboards.back_to_menu())
+    elif action == "manage":
+        if not is_admin:
+            await _edit_message(query, texts.no_access(), keyboards.back_to_menu())
+            return
+        context.user_data.pop("awaiting", None)
+        await _edit_message(query, texts.manage_screen(), keyboards.manage_menu())
+    elif action == "back":
+        context.user_data.pop("awaiting", None)
+        db.clear_pending(user.id)
+        await _edit_message(
+            query,
+            texts.main_menu(user.first_name, is_admin),
+            keyboards.main_menu(is_admin),
+        )
+
+
+# ---------------------------------------------------------------------- #
+#  Управление доступом
+# ---------------------------------------------------------------------- #
+async def _fetch_profile(context, user_id: int) -> tuple[Optional[str], Optional[str]]:
+    """Пробует получить имя и юзернейм пользователя через Telegram."""
+    try:
+        chat = await context.bot.get_chat(user_id)
+    except TelegramError:
+        return None, None
+    first_name, username = chat.first_name, chat.username
+    if first_name is not None or username is not None:
+        db.touch_user(user_id, first_name, username)
+    return first_name, username
+
+
+async def _handle_admin_action(query, context, user, action: str, parts: list[str]) -> None:
+    if action in ("add", "remove"):
+        await query.answer()
+        context.user_data["awaiting"] = action
+        await _edit_message(
+            query, texts.await_admin_id(action), keyboards.cancel_keyboard()
+        )
+    elif action == "list":
+        await query.answer()
+        await _show_admins(context, query)
+    elif action == "manage":
+        await query.answer()
+        context.user_data.pop("awaiting", None)
+        await _edit_message(query, texts.manage_screen(), keyboards.manage_menu())
+    elif action == "revoke" and len(parts) > 2 and parts[2].isdigit():
+        await _revoke_admin(query, context, int(parts[2]))
+    else:
+        await query.answer()
+
+
+async def _show_admins(context, query) -> None:
+    admins = db.list_admins()
+    for admin in admins:
+        if not admin.get("first_name"):
+            first_name, username = await _fetch_profile(context, admin["user_id"])
+            admin["first_name"] = admin.get("first_name") or first_name
+            admin["username"] = admin.get("username") or username
+
+    owner = db.get_user(OWNER_ID)
+    owner_name = owner["first_name"] if owner else None
+    owner_username = owner["username"] if owner else None
+    if not owner_name:
+        fetched_name, fetched_username = await _fetch_profile(context, OWNER_ID)
+        owner_name = owner_name or fetched_name
+        owner_username = owner_username or fetched_username
+
+    lines = [texts.admin_line(OWNER_ID, owner_name, owner_username, True)]
+    for admin in admins:
+        if admin["user_id"] == OWNER_ID:
+            continue
+        lines.append(
+            texts.admin_line(
+                admin["user_id"],
+                admin.get("first_name"),
+                admin.get("username"),
+                False,
+            )
+        )
+
+    await _edit_message(
+        query, texts.admins_screen(lines), keyboards.admins_menu(admins)
+    )
+
+
+async def _revoke_admin(query, context, target_id: int) -> None:
+    if target_id == OWNER_ID:
+        await query.answer("Владельца трогать нельзя", show_alert=True)
+        return
+
+    target = db.get_user(target_id)
+    if not target or target["role"] != "admin":
+        await query.answer("У пользователя нет доступа", show_alert=True)
+        return
+
+    db.set_role(target_id, "user")
+    await query.answer()
+    try:
+        await context.bot.send_message(
+            target_id, texts.admin_revoked_notice(), parse_mode="HTML"
+        )
+    except TelegramError:
+        pass
+    await _show_admins(context, query)
+
+
+# ---------------------------------------------------------------------- #
+#  Входящие сообщения
+# ---------------------------------------------------------------------- #
+async def _handle_admin_input(context, message: Message, user, mode: str) -> None:
+    raw = (message.text or "").strip().lstrip("@")
+    if not raw.isdigit():
+        await _reply(message, texts.invalid_id(), keyboards.cancel_keyboard())
+        return
+
+    target_id = int(raw)
+    if target_id == OWNER_ID:
+        await _reply(message, texts.owner_protected(), keyboards.cancel_keyboard())
+        return
+
+    profile = db.get_user(target_id)
+    first_name = profile["first_name"] if profile else None
+    username = profile["username"] if profile else None
+    if not first_name and not username:
+        first_name, username = await _fetch_profile(context, target_id)
+
+    label = texts.user_label(first_name, username, target_id)
+
+    if mode == "add":
+        if db.is_admin(target_id):
+            await _reply(message, texts.already_admin(label), keyboards.manage_menu())
+        else:
+            db.set_role(target_id, "admin")
+            await _reply(message, texts.admin_added(label), keyboards.manage_menu())
+            try:
+                await context.bot.send_message(
+                    target_id, texts.admin_granted_notice(), parse_mode="HTML"
+                )
+            except TelegramError:
+                pass
+    else:
+        if not db.is_admin(target_id):
+            await _reply(message, texts.not_admin(label), keyboards.manage_menu())
+        else:
+            db.set_role(target_id, "user")
+            await _reply(message, texts.admin_removed(label), keyboards.manage_menu())
+            try:
+                await context.bot.send_message(
+                    target_id, texts.admin_revoked_notice(), parse_mode="HTML"
+                )
+            except TelegramError:
+                pass
+
+    context.user_data.pop("awaiting", None)
+
+
+async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+
+    db.touch_user(user.id, user.first_name, user.username)
+
+    awaiting = context.user_data.get("awaiting")
+    if awaiting and db.is_admin(user.id):
+        await _handle_admin_input(context, message, user, awaiting)
+        return
+
+    target_id = db.get_pending(user.id)
+    if target_id is None:
+        is_admin = db.is_admin(user.id)
+        await _reply(message, texts.no_target(), keyboards.main_menu(is_admin))
+        return
+
+    kind = _message_kind(message)
+    if kind is None:
+        await _reply(message, texts.unsupported())
+        return
+
+    try:
+        if db.is_admin(target_id):
+            await _deliver_to_admin(context.bot, message, target_id, kind)
+        else:
+            await _deliver_anonymous(context.bot, message, target_id, kind)
+    except TelegramError as exc:
+        logger.warning("Ошибка доставки %s -> %s: %s", user.id, target_id, exc)
+        await _reply(message, texts.delivery_failed(), keyboards.after_send_menu())
+        return
+    except Exception:
+        logger.exception(
+            "Непредвиденная ошибка доставки %s -> %s", user.id, target_id
+        )
+        await _reply(message, texts.delivery_failed(), keyboards.after_send_menu())
+        return
+
+    db.log_message(user.id, target_id, kind)
+    await _reply(message, texts.sent_ok(), keyboards.after_send_menu())
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    logger.error(
+        "Ошибка при обработке обновления: %s",
+        context.error,
+        exc_info=context.error,
+    )
+

@@ -316,13 +316,13 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def cmd_bind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Команда /bind в группе/канале: привязывает чат (только владелец)."""
+    """Привязка чата администратором бота."""
     message = update.message
     user = update.effective_user
     chat = update.effective_chat
     if message is None or user is None or chat is None:
         return
-    if user.id != OWNER_ID:
+    if not db.is_admin(user.id):
         return
 
     if chat.type == "private":
@@ -336,10 +336,10 @@ async def cmd_bind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     link = await _build_link(context, code)
     text = texts.chat_linked(title, chat.id, link)
 
-    # Ссылку отправляем владельцу в личку, чтобы не спамить в чат
+    # Отправляем ссылку тому, кто вызвал /bind.
     try:
         await context.bot.send_message(
-            chat_id=OWNER_ID,
+            chat_id=user.id,
             text=text,
             parse_mode="HTML",
             link_preview_options=NO_PREVIEW,
@@ -410,6 +410,21 @@ async def button_handler(
         await query.answer("Ответь в личке бота" if target else None)
         return
 
+    if section == "blocks":
+        if not query.message or query.message.chat.id != user.id:
+            await query.answer("Открой меню в личке бота", show_alert=True)
+            return
+        await query.answer()
+        context.user_data.pop("reply_to", None)
+        page = int(action) if action.isdecimal() and len(action) <= 8 else 0
+        size = 8
+        rows = db.list_blocks(user.id, page * size, size + 1)
+        await _edit_message(
+            query, texts.blocks_screen(rows[:size], page, is_admin),
+            keyboards.blocks_menu(page, len(rows) > size),
+        )
+        return
+
     if section in ("menu", "admin", "chat", "send"):
         context.user_data.pop("reply_to", None)
 
@@ -428,9 +443,9 @@ async def button_handler(
         return
 
     if section == "chat":
-        if not is_owner:
+        if not is_admin:
             await query.answer(
-                "Только владелец может привязывать чаты", show_alert=True
+                "Только администраторы бота могут управлять чатами", show_alert=True
             )
             return
         await _handle_chat_action(query, context, user, action, parts)
@@ -484,8 +499,8 @@ async def _handle_menu(
         context.user_data.pop("awaiting_chat_link", None)
         await _edit_message(query, texts.manage_screen(), keyboards.manage_menu())
     elif action == "chats":
-        if not is_owner:
-            await _edit_message(query, texts.owner_only(), keyboards.back_to_menu())
+        if not is_admin:
+            await _edit_message(query, texts.no_access(), keyboards.back_to_menu())
             return
         context.user_data.pop("awaiting", None)
         context.user_data.pop("awaiting_chat_link", None)
@@ -626,14 +641,9 @@ async def _unlink_chat(query, context, chat_id: int) -> None:
 async def _handle_chat_action(
     query, context, user, action: str, parts: list[str]
 ) -> None:
-    if user.id != OWNER_ID:
-        await query.answer(
-            "Только владелец может привязывать чаты", show_alert=True
-        )
-        return
-
     if action == "add":
         await query.answer()
+        db.clear_pending(user.id)
         context.user_data.pop("awaiting", None)
         context.user_data["awaiting_chat_link"] = True
         username = await _bot_username(context)
@@ -695,6 +705,9 @@ async def _handle_chat_link_input(context, message: Message, user) -> None:
         )
         return
 
+    if chat.type not in ("group", "supergroup", "channel"):
+        await _reply(message, texts.chat_not_recognized(), keyboards.cancel_keyboard())
+        return
     title = title or getattr(chat, "title", None) or f"Чат {chat_id}"
     code = db.create_target_code(chat_id, title, user.id)
     link = await _build_link(context, code)
@@ -702,7 +715,7 @@ async def _handle_chat_link_input(context, message: Message, user) -> None:
     await _reply(
         message,
         texts.chat_linked(title, chat_id, link),
-        keyboards.main_menu(True, True),
+        keyboards.main_menu(True, user.id == OWNER_ID),
     )
 
 
@@ -756,6 +769,29 @@ async def _handle_admin_input(context, message: Message, user, mode: str) -> Non
     context.user_data.pop("awaiting", None)
 
 
+async def _deliver_reply(bot, message: Message, item: dict, kind: str) -> None:
+    destination = dict(
+        chat_id=item["sender_id"],
+        reply_parameters=ReplyParameters(
+            message_id=item["original_id"], allow_sending_without_reply=True
+        ),
+    )
+    content = message.text if kind == "text" else message.caption
+    limit = 4096 if kind == "text" else CAPTION_LIMIT
+    separate = kind in ("sticker", "video_note") or len(content or "") > limit - CAPTION_RESERVE
+    if separate or kind == "text":
+        await bot.send_message(
+            **destination, text=texts.formatted_reply(None if separate else content),
+            parse_mode="HTML", link_preview_options=NO_PREVIEW,
+        )
+        if not separate:
+            return
+    options = {} if separate else dict(caption=texts.formatted_reply(content), parse_mode="HTML")
+    await bot.copy_message(
+        **destination, from_chat_id=message.chat.id, message_id=message.message_id, **options
+    )
+
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.message
     user = update.effective_user
@@ -764,7 +800,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     db.touch_user(user.id, user.first_name, user.username)
 
-    if context.user_data.get("awaiting_chat_link") and user.id == OWNER_ID:
+    if context.user_data.get("awaiting_chat_link"):
+        if not db.is_admin(user.id):
+            context.user_data.pop("awaiting_chat_link", None)
+            await _reply(message, texts.no_access(), keyboards.back_to_menu())
+            return
         await _handle_chat_link_input(context, message, user)
         return
 
@@ -784,13 +824,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await _reply(message, "🚫 Этот отправитель заблокирован.")
             return
         try:
-            await context.bot.copy_message(
-                chat_id=item["sender_id"], from_chat_id=user.id,
-                message_id=message.message_id,
-                reply_parameters=ReplyParameters(
-                    message_id=item["original_id"], allow_sending_without_reply=True
-                ),
-            )
+            await _deliver_reply(context.bot, message, item, kind)
         except TelegramError:
             await _reply(message, texts.delivery_failed(), keyboards.back_to_menu())
             return

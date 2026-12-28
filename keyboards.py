@@ -11,14 +11,13 @@ from config import OWNER_ID
 def main_menu(is_admin: bool, is_owner: bool = False) -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton("🔗 Моя ссылка", callback_data="menu:link")],
+        [InlineKeyboardButton("🚫 Заблокированные", callback_data="blocks:0")],
     ]
-    if is_owner:
-        rows.append(
-            [
-                InlineKeyboardButton("👑 Управление доступом", callback_data="menu:manage"),
-                InlineKeyboardButton("📢 Каналы и группы", callback_data="menu:chats"),
-            ]
-        )
+    if is_admin or is_owner:
+        tools = [InlineKeyboardButton("📢 Каналы и группы", callback_data="menu:chats")]
+        if is_owner:
+            tools.insert(0, InlineKeyboardButton("👑 Управление доступом", callback_data="menu:manage"))
+        rows.append(tools)
     admin_row: list[InlineKeyboardButton] = []
     if is_admin:
         admin_row.append(
@@ -27,6 +26,17 @@ def main_menu(is_admin: bool, is_owner: bool = False) -> InlineKeyboardMarkup:
     if admin_row:
         rows.append(admin_row)
     rows.append([InlineKeyboardButton("ℹ️ Помощь", callback_data="menu:help")])
+    return InlineKeyboardMarkup(rows)
+
+
+def blocks_menu(page: int, more: bool) -> InlineKeyboardMarkup:
+    nav = []
+    if page:
+        nav.append(InlineKeyboardButton("⬅️ Назад", callback_data=f"blocks:{page - 1}"))
+    if more:
+        nav.append(InlineKeyboardButton("Далее ➡️", callback_data=f"blocks:{page + 1}"))
+    rows = [nav] if nav else []
+    rows.append([InlineKeyboardButton("🏠 В главное меню", callback_data="menu:back")])
     return InlineKeyboardMarkup(rows)
 
 

@@ -240,6 +240,21 @@ class Database:
                 "INSERT OR IGNORE INTO link_blocks VALUES (?, ?)", (code, sender_id)
             )
 
+    def list_blocks(self, user_id: int, offset: int, limit: int) -> list[UserRow]:
+        rows = self._fetchall("""
+            SELECT b.sender_id, t.title, t.chat_id, s.first_name, s.username,
+                   (SELECT MAX(d.message_id) FROM deliveries d
+                    WHERE d.code = b.code AND d.sender_id = b.sender_id) AS last_message
+            FROM link_blocks b
+            LEFT JOIN targets t ON t.code = b.code
+            LEFT JOIN users s ON s.user_id = b.sender_id
+            WHERE b.code = (SELECT link_code FROM users WHERE user_id = ?)
+               OR (? AND t.chat_id IS NOT NULL)
+            ORDER BY t.chat_id IS NOT NULL, t.chat_id, b.rowid DESC
+            LIMIT ? OFFSET ?
+        """, (user_id, self.is_admin(user_id), limit, offset))
+        return [dict(row) for row in rows]
+
     def blocked(self, code: str, sender_id: int) -> bool:
         return self._fetchone(
             "SELECT 1 FROM link_blocks WHERE code = ? AND sender_id = ?",

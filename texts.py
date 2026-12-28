@@ -6,7 +6,33 @@ from typing import Optional
 
 DIVIDER = "───────────────"
 BLOCKED = "🚫 Ты больше не можешь отправлять сообщения по этой ссылке."
-REPLY_PROMPT = "💬 Отправь ответ на анонку одним сообщением. Для отмены нажми /cancel."
+REPLY_PROMPT = "✍️ Ответ на анонку\n\nПришли текст или медиа одним сообщением. Бот доставит ответ автору в личку."
+REPLY_TITLE = "💬 Ответ на твою анонку"
+
+
+def formatted_reply(content: Optional[str]) -> str:
+    header = f"<b>{REPLY_TITLE}</b>"
+    return f"{header}\n\n<blockquote>{esc(content)}</blockquote>" if content else header
+
+
+def blocks_screen(rows: list[dict], page: int, is_admin: bool) -> str:
+    lines = ["<b>🚫 Заблокированные</b>"]
+    if not rows:
+        return lines[0] + "\n\nСписок пуст."
+    previous = None
+    for row in rows:
+        chat_id = row['chat_id']
+        if chat_id != previous or len(lines) == 1:
+            title = (row['title'] or f'Чат {chat_id}') if chat_id else 'Моя ссылка'
+            lines.append(f"\n<b>{esc(title[:100])}</b>")
+            previous = chat_id
+        if is_admin:
+            label = user_label(row['first_name'], row['username'], row['sender_id'])
+        else:
+            label = f"Аноним · последняя анонка №{row['last_message']}"
+        lines.append(f"• {label}")
+    lines.append(f"\nСтраница {page + 1}")
+    return "\n".join(lines)
 
 # Заголовки для типов анонимных сообщений (в стиле «У тебя новое ...»)
 KIND_LABELS = {
@@ -359,7 +385,7 @@ def admin_added(label: str) -> str:
     return (
         f"✅ {label} теперь <b>администратор</b>.\n\n"
         "<blockquote>Он получит уведомление и сможет видеть авторов "
-        "сообщений и управлять доступом.</blockquote>"
+        "сообщений и управлять привязанными чатами.</blockquote>"
     )
 
 
@@ -379,8 +405,8 @@ def admin_granted_notice() -> str:
     return (
         "👑 <b>Тебе выдан доступ администратора</b>\n\n"
         "<blockquote>Теперь ты видишь авторов анонимных сообщений. "
-        "Управлять доступом можно в меню → "
-        "«👑 Управление доступом».</blockquote>"
+        "Привязывать и отвязывать чаты можно в меню → "
+        "«📢 Каналы и группы».</blockquote>"
     )
 
 

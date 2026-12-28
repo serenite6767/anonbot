@@ -30,6 +30,13 @@ def main_menu(is_admin: bool, is_owner: bool = False) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(rows)
 
 
+def anonymous_actions() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton("💬 Ответить", callback_data="anon:reply"),
+        InlineKeyboardButton("🚫 Заблокировать", callback_data="anon:block"),
+    ]])
+
+
 def back_to_menu() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [[InlineKeyboardButton("🏠 В главное меню", callback_data="menu:back")]]

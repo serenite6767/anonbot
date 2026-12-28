@@ -73,6 +73,18 @@ class Database:
                 )
                 """
             )
+            self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS deliveries (
+                    chat_id INTEGER, message_id INTEGER, code TEXT NOT NULL,
+                    sender_id INTEGER NOT NULL, original_id INTEGER NOT NULL,
+                    PRIMARY KEY (chat_id, message_id)
+                )
+            """)
+            self._conn.execute("""
+                CREATE TABLE IF NOT EXISTS link_blocks (
+                    code TEXT, sender_id INTEGER, PRIMARY KEY (code, sender_id)
+                )
+            """)
             # Мягкая миграция старой базы: добавляем недостающие колонки
             columns = {
                 row["name"]
@@ -208,6 +220,32 @@ class Database:
     # ------------------------------------------------------------------ #
     #  Активные диалоги (кто сейчас может отправить сообщение)
     # ------------------------------------------------------------------ #
+    def save_delivery(self, chat_id, message_id, code, sender_id, original_id):
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO deliveries VALUES (?, ?, ?, ?, ?)",
+                (chat_id, message_id, code, sender_id, original_id),
+            )
+
+    def delivery(self, chat_id, message_id):
+        row = self._fetchone(
+            "SELECT * FROM deliveries WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        )
+        return dict(row) if row else None
+
+    def block_sender(self, code: str, sender_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO link_blocks VALUES (?, ?)", (code, sender_id)
+            )
+
+    def blocked(self, code: str, sender_id: int) -> bool:
+        return self._fetchone(
+            "SELECT 1 FROM link_blocks WHERE code = ? AND sender_id = ?",
+            (code, sender_id),
+        ) is not None
+
     def set_pending(self, sender_id: int, target_id: int, kind: str = "user") -> None:
         with self._lock, self._conn:
             self._conn.execute(

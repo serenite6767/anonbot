@@ -138,6 +138,7 @@ async def _deliver_anonymous(
     Возвращает первое отправленное сообщение (для ответа карточкой).
     """
     labels = texts.CHAT_KIND_LABELS if chat_mode else texts.KIND_LABELS
+    keyboard = keyboards.anonymous_actions()
     label = labels[kind]
     content = message.text if kind == "text" else message.caption
 
@@ -145,6 +146,7 @@ async def _deliver_anonymous(
         return await bot.send_message(
             chat_id=target_id,
             text=texts.anonymous_message(label, content),
+            reply_markup=keyboard,
             parse_mode="HTML",
             link_preview_options=NO_PREVIEW,
         )
@@ -153,7 +155,7 @@ async def _deliver_anonymous(
 
     # Медиа, к которому Telegram не позволяет прикрепить подпись
     if kind in ("voice", "video_note", "sticker"):
-        sent = await _send_media(bot, target_id, kind, file_id)
+        sent = await _send_media(bot, target_id, kind, file_id, reply_markup=keyboard)
         if content:
             await bot.send_message(
                 chat_id=target_id,
@@ -171,10 +173,11 @@ async def _deliver_anonymous(
             kind,
             file_id,
             caption=texts.anonymous_message(label, content),
+            reply_markup=keyboard,
             parse_mode="HTML",
         )
 
-    sent = await _send_media(bot, target_id, kind, file_id)
+    sent = await _send_media(bot, target_id, kind, file_id, reply_markup=keyboard)
     if content:
         await bot.send_message(
             chat_id=target_id,
@@ -185,12 +188,10 @@ async def _deliver_anonymous(
     return sent
 
 
-async def _deliver_to_admin(
-    bot, message: Message, target_id: int, kind: str
+async def _send_admin_card(
+    bot, message: Message, target_id: int, delivered: Message
 ) -> None:
-    """Админ получает оформленное анонимное сообщение и карточку отправителя."""
     sender = message.from_user
-    delivered = await _deliver_anonymous(bot, message, target_id, kind)
 
     card = texts.sender_card(sender.first_name, sender.username, sender.id)
     reply_parameters = (
@@ -238,6 +239,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if message is None or user is None:
         return
 
+    context.user_data.pop("reply_to", None)
     context.user_data.pop("awaiting", None)
     context.user_data.pop("awaiting_chat_link", None)
     db.touch_user(user.id, user.first_name, user.username)
@@ -246,6 +248,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     code = context.args[0] if context.args else None
     if code:
+        if db.blocked(code, user.id):
+            db.clear_pending(user.id)
+            await _reply(message, texts.BLOCKED, keyboards.back_to_menu())
+            return
         target = db.get_target_by_code(code)
         if target is not None:
             db.set_pending(user.id, target["chat_id"], kind="chat")
@@ -296,6 +302,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if message is None or user is None:
         return
 
+    context.user_data.pop("reply_to", None)
     context.user_data.pop("awaiting", None)
     context.user_data.pop("awaiting_chat_link", None)
     db.clear_pending(user.id)
@@ -357,6 +364,54 @@ async def button_handler(
     parts = data.split(":")
     section = parts[0]
     action = parts[1] if len(parts) > 1 else ""
+
+    if section == "anon":
+        msg = query.message
+        item = db.delivery(msg.chat.id, msg.message_id) if msg else None
+        if not item:
+            await query.answer("Сообщение недоступно", show_alert=True)
+            return
+        code = item["code"]
+        target = db.get_target_by_code(code)
+        allowed = (target["chat_id"] == msg.chat.id) if target else (
+            user.id == msg.chat.id == db.get_owner_by_code(code)
+        )
+        if not allowed:
+            await query.answer("Нет доступа к этой ссылке", show_alert=True)
+            return
+        if action == "block":
+            if target and not is_admin:
+                await query.answer(
+                    "Блокировать отправителей могут только администраторы бота.",
+                    show_alert=True,
+                )
+                return
+            db.block_sender(code, item["sender_id"])
+            if context.user_data.get("reply_to") == item:
+                context.user_data.pop("reply_to")
+            await query.answer("🚫 Отправитель заблокирован по этой ссылке", show_alert=True)
+            return
+        if action != "reply" or db.blocked(code, item["sender_id"]):
+            await query.answer("Ответ недоступен", show_alert=True)
+            return
+        try:
+            await context.bot.send_message(
+                chat_id=user.id, text=texts.REPLY_PROMPT,
+                reply_markup=keyboards.cancel_keyboard(),
+                reply_parameters=None if target else ReplyParameters(message_id=msg.message_id),
+            )
+        except TelegramError:
+            await query.answer("Открой личку с ботом и нажми /start", show_alert=True)
+            return
+        db.clear_pending(user.id)
+        context.user_data.pop("awaiting", None)
+        context.user_data.pop("awaiting_chat_link", None)
+        context.user_data["reply_to"] = item
+        await query.answer("Ответь в личке бота" if target else None)
+        return
+
+    if section in ("menu", "admin", "chat", "send"):
+        context.user_data.pop("reply_to", None)
 
     if section == "menu":
         await query.answer()
@@ -718,6 +773,30 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await _handle_admin_input(context, message, user, awaiting)
         return
 
+    item = context.user_data.get("reply_to")
+    if item:
+        kind = _message_kind(message)
+        if not kind:
+            await _reply(message, texts.unsupported(), keyboards.cancel_keyboard())
+            return
+        context.user_data.pop("reply_to")
+        if db.blocked(item["code"], item["sender_id"]):
+            await _reply(message, "🚫 Этот отправитель заблокирован.")
+            return
+        try:
+            await context.bot.copy_message(
+                chat_id=item["sender_id"], from_chat_id=user.id,
+                message_id=message.message_id,
+                reply_parameters=ReplyParameters(
+                    message_id=item["original_id"], allow_sending_without_reply=True
+                ),
+            )
+        except TelegramError:
+            await _reply(message, texts.delivery_failed(), keyboards.back_to_menu())
+            return
+        await _reply(message, "✅ Ответ отправлен!", keyboards.back_to_menu())
+        return
+
     pending = db.get_pending(user.id)
     if pending is None:
         is_admin = db.is_admin(user.id)
@@ -733,19 +812,24 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return
 
     target_id = pending["id"]
+    chat_mode = pending["kind"] == "chat"
+    target = db.get_target_by_chat(target_id) if chat_mode else db.get_user(target_id)
+    code = target and target["code" if chat_mode else "link_code"]
+    if not code or db.blocked(code, user.id):
+        db.clear_pending(user.id)
+        await _reply(message, texts.BLOCKED if code else texts.expired_link(), keyboards.back_to_menu())
+        return
     try:
-        if pending["kind"] == "chat":
-            # Ссылка для группы/канала: сообщение и данные автора идут только в чат
-            delivered = await _deliver_anonymous(
-                context.bot, message, target_id, kind, chat_mode=True
-            )
+        delivered = await _deliver_anonymous(
+            context.bot, message, target_id, kind, chat_mode=chat_mode
+        )
+        db.save_delivery(target_id, delivered.message_id, code, user.id, message.message_id)
+        if chat_mode:
             await _send_sender_card_to_chat(
                 context.bot, message, target_id, delivered
             )
         elif db.is_admin(target_id):
-            await _deliver_to_admin(context.bot, message, target_id, kind)
-        else:
-            await _deliver_anonymous(context.bot, message, target_id, kind)
+            await _send_admin_card(context.bot, message, target_id, delivered)
     except TelegramError as exc:
         logger.warning("Ошибка доставки %s -> %s: %s", user.id, target_id, exc)
         await _reply(message, texts.delivery_failed(), keyboards.after_send_menu())

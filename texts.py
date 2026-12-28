@@ -32,6 +32,7 @@ def blocks_screen(rows: list[dict], page: int, is_admin: bool) -> str:
             label = f"Аноним · последняя анонка №{row['last_message']}"
         lines.append(f"• {label}")
     lines.append(f"\nСтраница {page + 1}")
+    lines.append("Разблокировать: <code>/unblock ID</code> или <code>/unblock @username</code>")
     return "\n".join(lines)
 
 # Заголовки для типов анонимных сообщений (в стиле «У тебя новое ...»)
@@ -359,17 +360,15 @@ def await_admin_id(mode: str) -> str:
     title = _AWAIT_TITLES.get(mode, "Кому изменить доступ?")
     return (
         f"🆔 <b>{title}</b>\n\n"
-        "Отправь <b>числовой ID</b> пользователя следующим сообщением.\n\n"
-        "<blockquote>Пример: <code>123456789</code>. "
-        "Узнать ID можно, например, через бота @userinfobot.</blockquote>"
+        "Отправь ID или @username пользователя.\n\n"
+        "Пример: <code>123456789</code> или <code>@username</code>."
     )
 
 
 def invalid_id() -> str:
     return (
-        "⚠️ <b>Нужен числовой ID</b>\n\n"
-        "<blockquote>Отправь только цифры, например <code>123456789</code>, "
-        "или нажми «❌ Отмена».</blockquote>"
+        "⚠️ Не удалось определить пользователя. Отправь числовой ID или @username. "
+        "Для поиска по имени пользователь должен сначала написать боту /start."
     )
 
 

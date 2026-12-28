@@ -28,6 +28,7 @@ def main() -> None:
     app.add_handler(CommandHandler("help", handlers.cmd_help))
     app.add_handler(CommandHandler("cancel", handlers.cmd_cancel))
     app.add_handler(CommandHandler("bind", handlers.cmd_bind))
+    app.add_handler(CommandHandler("unblock", handlers.cmd_unblock, filters.ChatType.PRIVATE))
     app.add_handler(CallbackQueryHandler(handlers.button_handler))
     app.add_handler(
         MessageHandler(

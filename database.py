@@ -255,6 +255,30 @@ class Database:
         """, (user_id, self.is_admin(user_id), limit, offset))
         return [dict(row) for row in rows]
 
+    def username_candidates(self, username: str) -> list[int]:
+        return [row[0] for row in self._fetchall(
+            "SELECT user_id FROM users WHERE username = ? COLLATE NOCASE LIMIT 6",
+            (username,),
+        )]
+
+    def unblock_options(self, actor: int, sender: int) -> list[UserRow]:
+        rows = self._fetchall("""
+            SELECT b.code, t.chat_id, t.title FROM link_blocks b
+            LEFT JOIN targets t ON b.code = t.code
+            WHERE b.sender_id = ? AND (
+                b.code = (SELECT link_code FROM users WHERE user_id = ?)
+                OR (? AND t.chat_id IS NOT NULL))
+        """, (sender, actor, self.is_admin(actor)))
+        return [dict(row) for row in rows]
+
+    def unblock(self, actor: int, sender: int, code: str) -> bool:
+        with self._lock, self._conn:
+            if not any(r['code'] == code for r in self.unblock_options(actor, sender)):
+                return False
+            return self._conn.execute(
+                "DELETE FROM link_blocks WHERE code = ? AND sender_id = ?", (code, sender)
+            ).rowcount == 1
+
     def blocked(self, code: str, sender_id: int) -> bool:
         return self._fetchone(
             "SELECT 1 FROM link_blocks WHERE code = ? AND sender_id = ?",

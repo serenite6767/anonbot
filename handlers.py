@@ -315,6 +315,56 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     )
 
 
+async def _resolve_user(context, raw: str) -> Optional[int]:
+    if raw.isascii() and raw.isdigit() and len(raw) <= 16:
+        value = int(raw)
+        return value if 0 < value < 2**52 else None
+    if not raw.startswith("@") or not raw.isascii() or not 2 <= len(raw) <= 33:
+        return None
+    name = raw[1:].lower()
+    # Telegram не ищет личные профили по @username. Проверяем актуальность по ID.
+    for candidate in db.username_candidates(name):
+        try:
+            chat = await context.bot.get_chat(candidate)
+        except TelegramError:
+            continue
+        if chat.type == "private" and (chat.username or "").lower() == name:
+            return candidate
+    return None
+
+
+async def cmd_unblock(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.message
+    actor = update.effective_user.id
+    args = context.args or []
+    if len(args) not in (1, 2):
+        await _reply(message, "Используй <code>/unblock 123456789</code> или <code>/unblock @username</code>.")
+        return
+    sender = await _resolve_user(context, args[0])
+    if sender is None:
+        await _reply(message, texts.invalid_id())
+        return
+    options = db.unblock_options(actor, sender)
+    if len(args) == 2:
+        options = [r for r in options if args[1] == str(r['chat_id'] or 'me')]
+    if len(options) > 1:
+        lines = ["Выбери ссылку и отправь соответствующую команду:"]
+        for row in options:
+            title = row['title'] or ('Чат' if row['chat_id'] else 'Моя ссылка')
+            scope = row['chat_id'] or 'me'
+            lines.append(f"{texts.esc(title[:80])}\n<code>/unblock {args[0]} {scope}</code>")
+            if len(lines) == 16:
+                await _reply(message, "\n\n".join(lines))
+                lines = []
+        if lines:
+            await _reply(message, "\n\n".join(lines))
+        return
+    if options and db.unblock(actor, sender, options[0]['code']):
+        await _reply(message, "✅ Пользователь снова может писать по этой ссылке.")
+    else:
+        await _reply(message, "Блокировка не найдена или нет доступа к ссылке.")
+
+
 async def cmd_bind(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Привязка чата администратором бота."""
     message = update.message
@@ -723,12 +773,11 @@ async def _handle_chat_link_input(context, message: Message, user) -> None:
 #  Входящие сообщения
 # ---------------------------------------------------------------------- #
 async def _handle_admin_input(context, message: Message, user, mode: str) -> None:
-    raw = (message.text or "").strip().lstrip("@")
-    if not raw.isdigit():
+    target_id = await _resolve_user(context, (message.text or "").strip())
+    if target_id is None:
         await _reply(message, texts.invalid_id(), keyboards.cancel_keyboard())
         return
 
-    target_id = int(raw)
     if target_id == OWNER_ID:
         await _reply(message, texts.owner_protected(), keyboards.cancel_keyboard())
         return
